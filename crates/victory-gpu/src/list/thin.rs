@@ -192,6 +192,8 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// Deferred host callbacks (e.g. FidelityFX upscaler dispatches).
+    external: Vec<Option<Box<dyn FnOnce(This) + Send>>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -243,7 +245,12 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(
+                back,
+                &chunk,
+                || self.abandoned.load(Acquire),
+                |idx| held(&self.inner).external.get_mut(idx).and_then(Option::take),
+            );
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -300,7 +307,13 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let default_threads = std::thread::available_parallelism()
+        .map_or(4, |n| (n.get() / 2).clamp(2, 8));
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -469,6 +482,34 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const EXTERNAL: u64 = after(17);
+
+/// Appends an external host callback to `this` if it is an open thin stream, or
+/// runs it immediately if `this` is backed directly by a host list.
+pub(super) fn record_external(this: This, f: impl FnOnce(This) + Send + 'static) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    if super::host_list(this).is_some() {
+        f(this);
+        return true;
+    }
+    let fref = front(this);
+    let Some(rec) = fref.recording.clone() else {
+        return false;
+    };
+    if fref.closed {
+        return false;
+    }
+    let idx = {
+        let mut inner = held(&rec.inner);
+        let idx = inner.external.len();
+        inner.external.push(Some(Box::new(f)));
+        idx
+    };
+    fref.put(EXTERNAL, &[idx as u64]);
+    true
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -680,7 +721,12 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate(
+    list: This,
+    stream: &[u64],
+    left: impl Fn() -> bool,
+    mut take_external: impl FnMut(usize) -> Option<Box<dyn FnOnce(This) + Send>>,
+) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -697,6 +743,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        if op == EXTERNAL {
+            if let Some(cb) = w.first().and_then(|&idx| take_external(idx as usize))
+                && !skip
+            {
+                cb(list);
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {

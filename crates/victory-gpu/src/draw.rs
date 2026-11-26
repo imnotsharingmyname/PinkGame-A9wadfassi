@@ -1241,6 +1241,16 @@ impl State {
         crate::draw::blend_factor(list, factor);
     }
 
+    /// External host work (such as FidelityFX upscaling) bound its own heaps,
+    /// root signatures, pipeline and render targets onto the host command list.
+    pub(crate) fn host_state_lost(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [usize::MAX; 2];
+        self.host_heaps_set = false;
+        self.host_targets = None;
+    }
+
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
